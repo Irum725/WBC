@@ -120,7 +120,8 @@
             <button type="button" class="btn btn-sm btn-outline-danger sort-preset-btn" data-col="thr">🚀 홈런순</button>
             <button type="button" class="btn btn-sm btn-outline-warning text-dark sort-preset-btn" data-col="trbi">🏆 타점순</button>
             <button type="button" class="btn btn-sm btn-outline-info text-dark sort-preset-btn" data-col="sslg">💥 장타율순</button>
-            <button type="button" class="btn btn-sm btn-outline-secondary sort-preset-btn" data-col="sobp">🛡️ 출루율순</button>
+            <button type="button" class="btn btn-sm btn-outline-warning text-dark sort-preset-btn" data-col="market_value">💰 몸값순</button>
+            <button type="button" class="btn btn-sm btn-outline-danger sort-preset-btn" data-col="mvp_pts">🔥 MVP점수순</button>
             <button type="button" class="btn btn-sm btn-outline-dark sort-preset-btn" data-col="tab">🏏 타수순</button>
         </div>
     </div>
@@ -132,7 +133,7 @@
             <thead class="table-dark text-nowrap">
                 <tr>
                     <th style="width: 75px;">순위</th>
-                    <th class="sortable-th" data-col="name" data-type="text" style="width: 190px; min-width: 170px;" title="클릭하여 선수명 정렬">
+                    <th class="sortable-th sticky-col-name" data-col="name" data-type="text" style="width: 190px; min-width: 170px;" title="클릭하여 선수명 정렬">
                         선수명 / 컨디션·성장 <i class="fa-solid fa-sort sort-icon"></i>
                     </th>
                     <th class="sortable-th" data-col="team" data-type="text" style="width: 100px;" title="클릭하여 소속 정렬">
@@ -174,8 +175,11 @@
                     <th class="sortable-th" data-col="sslg" data-type="num" style="width: 75px;" title="클릭하여 장타율 정렬">
                         장타율 <i class="fa-solid fa-sort sort-icon"></i>
                     </th>
-                    <th class="sortable-th" data-col="sobp" data-type="num" style="width: 75px;" title="클릭하여 출루율 정렬">
-                        출루율 <i class="fa-solid fa-sort sort-icon"></i>
+                    <th class="sortable-th text-warning-emphasis" data-col="market_value" data-type="num" style="width: 90px;" title="클릭하여 몸값 정렬">
+                        몸값 <i class="fa-solid fa-sort sort-icon"></i>
+                    </th>
+                    <th class="sortable-th" data-col="mvp_pts" data-type="num" style="width: 85px;" title="W.B.C 공인 종합 기여도: 안타×2 + 홈런×3 + 타점×1.5">
+                        🔥 MVP점수 <i class="fa-solid fa-sort sort-icon"></i>
                     </th>
                 </tr>
             </thead>
@@ -190,7 +194,7 @@
                         {% else %}{{ loop.index }}위
                         {% endif %}
                     </td>
-                    <td class="text-start ps-3 py-2 text-nowrap" data-col="name" data-val="{{ p.name }}">
+                    <td class="text-start ps-3 py-2 text-nowrap sticky-col-name" data-col="name" data-val="{{ p.name }}">
                         <div class="d-flex align-items-center gap-1 flex-wrap">
                             <a href="{{ url_for('analytics_page', player_id=p.id) }}" class="fw-bold text-decoration-none text-dark hover-primary" title="성장 분석 차트 보기" style="font-size: 0.95rem;">
                                 {{ p.name }}
@@ -252,8 +256,11 @@
                     <td class="stat-mono" data-col="sslg" data-val="{{ p.sslg }}">
                         {{ p.sslg | rate }}
                     </td>
-                    <td class="stat-mono" data-col="sobp" data-val="{{ p.sobp }}">
-                        {{ p.sobp | rate }}
+                    <td class="stat-mono fw-bold text-primary" data-col="market_value" data-val="{{ p.market_value }}">
+                        {{ "{:,}".format(p.market_value) }}만
+                    </td>
+                    <td class="stat-mono fw-bold text-danger" data-col="mvp_pts" data-val="{{ p.mvp_pts }}">
+                        {{ '%g'|format(p.mvp_pts or 0) }}점
                     </td>
                 </tr>
                 {% else %}
@@ -271,7 +278,7 @@
         <i class="fa-solid fa-circle-info text-primary me-1"></i>현재 정렬 기준: <strong>타율 내림차순 (높은순 ⬇️)</strong> | 컬럼 헤더 클릭 시 즉시 순위가 재계산됩니다.
     </div>
     <div class="text-secondary">
-        ※ 볼넷/사구 데이터 미포함 시 출루율 = 타율
+        ※ <strong>🔥 MVP점수 산식:</strong> (안타 × 2점) + (홈런 × 3점) + (타점 × 1.5점)
     </div>
 </div>
 
@@ -291,7 +298,7 @@ document.addEventListener('DOMContentLoaded', function() {
         name: '선수명', team: '소속팀', games: '경기수', order: '타순', tab: '타수',
         th: '안타', t1b: '1루타', t2b: '2루타', t3b: '3루타',
         thr: '홈런', trbi: '타점', tk: '삼진', tdp: '병살',
-        savg: '타율', sslg: '장타율', sobp: '출루율'
+        savg: '타율', sslg: '장타율', mvp_pts: 'MVP점수', market_value: '몸값'
     };
 
     function sortTable(col, direction) {
@@ -332,9 +339,12 @@ document.addEventListener('DOMContentLoaded', function() {
                 } else if (col === 'trbi') {
                     // 타점 동률 -> 홈런 많은 순 -> 안타 많은 순
                     comp = (getSubVal(rowA, 'thr') - getSubVal(rowB, 'thr')) || (getSubVal(rowA, 'th') - getSubVal(rowB, 'th'));
-                } else if (col === 'sslg' || col === 'sobp') {
-                    // 장타율/출루율 동률 -> 타율 높은 순 -> 홈런 많은 순
+                } else if (col === 'sslg') {
+                    // 장타율 동률 -> 타율 높은 순 -> 홈런 많은 순
                     comp = (getSubVal(rowA, 'savg') - getSubVal(rowB, 'savg')) || (getSubVal(rowA, 'thr') - getSubVal(rowB, 'thr'));
+                } else if (col === 'mvp_pts') {
+                    // MVP점수 동률 -> 홈런 많은 순 -> 타점 많은 순 -> 타율 높은 순
+                    comp = (getSubVal(rowA, 'thr') - getSubVal(rowB, 'thr')) || (getSubVal(rowA, 'trbi') - getSubVal(rowB, 'trbi')) || (getSubVal(rowA, 'savg') - getSubVal(rowB, 'savg'));
                 } else if (col === 'tab') {
                     // 타수 동률 -> 안타 많은 순
                     comp = (getSubVal(rowA, 'th') - getSubVal(rowB, 'th'));

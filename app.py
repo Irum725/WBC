@@ -99,13 +99,79 @@ def phonor_filter(p_or_name, title=''):
             pass
     return format_player_honorific(str(p_or_name), title)
 
+def get_available_years(conn=None):
+    close_conn = False
+    if conn is None:
+        conn = get_db()
+        close_conn = True
+    try:
+        rows = conn.execute('''
+            SELECT DISTINCT substr(game_date, 1, 4) AS y
+            FROM games
+            WHERE game_date IS NOT NULL AND length(game_date) >= 4
+            ORDER BY y DESC
+        ''').fetchall()
+        years = {r['y'] for r in rows if r['y'] and r['y'].isdigit()}
+    finally:
+        if close_conn:
+            conn.close()
+    # 현재 연도 및 기본 시즌(2026, 2027) 보장
+    cur_year = str(datetime.now().year)
+    years.add(cur_year)
+    years.add('2026')
+    years.add('2027')
+    return sorted(years, reverse=True)
+
+
+def get_selected_year(conn=None):
+    req_year = request.args.get('year')
+    if req_year in ('all',) or (req_year and req_year.isdigit() and len(req_year) == 4):
+        session['selected_year'] = req_year
+        return req_year
+
+    sess_year = session.get('selected_year')
+    if sess_year in ('all',) or (sess_year and str(sess_year).isdigit() and len(str(sess_year)) == 4):
+        return str(sess_year)
+
+    close_conn = False
+    if conn is None:
+        conn = get_db()
+        close_conn = True
+    try:
+        row = conn.execute(
+            'SELECT substr(game_date, 1, 4) AS y FROM games WHERE game_date IS NOT NULL ORDER BY game_date DESC, id DESC LIMIT 1'
+        ).fetchone()
+        default_year = row['y'] if (row and row['y']) else str(datetime.now().year)
+    finally:
+        if close_conn:
+            conn.close()
+    session['selected_year'] = default_year
+    return default_year
+
+
+@app.route('/set-season/<year>')
+def set_season(year):
+    if year == 'all' or (year.isdigit() and len(year) == 4):
+        session['selected_year'] = year
+    next_url = request.args.get('next') or request.referrer or url_for('index')
+    return redirect(next_url)
+
+
 @app.context_processor
 def inject_auth():
+    conn = get_db()
+    try:
+        avail_years = get_available_years(conn)
+        sel_year = get_selected_year(conn)
+    finally:
+        conn.close()
     return {
         'is_admin': session.get('is_admin', False),
         'fmt_rate': fmt_rate,
         'fmt_title': format_player_display,
-        'fmt_honor': format_player_honorific
+        'fmt_honor': format_player_honorific,
+        'selected_year': sel_year,
+        'available_years': avail_years,
     }
 
 # ─────────────────────────────────────────────
@@ -403,27 +469,39 @@ def get_scoreboard_data(game, conn=None):
 @app.route('/')
 def index():
     conn = get_db()
+    sel_year = get_selected_year(conn)
+    is_all = (sel_year == 'all')
+    g_where = '' if is_all else 'WHERE substr(game_date, 1, 4) = ?'
+    g_params = () if is_all else (sel_year,)
+
     latest = conn.execute(
-        'SELECT * FROM games ORDER BY game_date DESC, id DESC LIMIT 1'
+        f'SELECT * FROM games {g_where} ORDER BY game_date DESC, id DESC LIMIT 1',
+        g_params
     ).fetchone()
-    game_count = conn.execute('SELECT COUNT(*) FROM games').fetchone()[0]
+    game_count = conn.execute(
+        f'SELECT COUNT(*) FROM games {g_where}',
+        g_params
+    ).fetchone()[0]
     total_players = conn.execute('SELECT COUNT(*) FROM players WHERE is_active = 1').fetchone()[0]
 
     # 시즌 종합 통계
-    season_row = conn.execute('''
-        SELECT COALESCE(SUM(ab), 0) tab,
-               COALESCE(SUM(hits), 0) th,
-               COALESCE(SUM(hr), 0) thr,
-               COALESCE(SUM(rbi), 0) trbi
-        FROM batting_records
-    ''').fetchone()
+    br_join = '' if is_all else 'JOIN games g ON g.id = br.game_id WHERE substr(g.game_date, 1, 4) = ?'
+    season_row = conn.execute(f'''
+        SELECT COALESCE(SUM(br.ab), 0) tab,
+               COALESCE(SUM(br.hits), 0) th,
+               COALESCE(SUM(br.hr), 0) thr,
+               COALESCE(SUM(br.rbi), 0) trbi
+        FROM batting_records br
+        {br_join}
+    ''', g_params).fetchone()
     season_hits = season_row['th']
     season_hr = season_row['thr']
     season_rbi = season_row['trbi']
     season_avg = round(season_row['th'] / season_row['tab'], 3) if season_row['tab'] > 0 else 0.0
 
     # TOP 5 선수 (p.id 포함)
-    top5_rows = conn.execute('''
+    top5_where = '' if is_all else 'WHERE substr(g.game_date, 1, 4) = ?'
+    top5_rows = conn.execute(f'''
         SELECT p.id, p.name, p.team, p.title,
                COUNT(DISTINCT br.game_id) games,
                SUM(br.ab) tab, SUM(br.hits) th, SUM(br.hr) thr, SUM(br.rbi) trbi,
@@ -433,11 +511,14 @@ def index():
                CASE WHEN SUM(br.ab)>0
                     THEN ROUND(CAST(SUM(br.singles)+SUM(br.doubles)*2+SUM(br.triples)*3+SUM(br.hr)*4 AS REAL)/SUM(br.ab),3)
                     ELSE 0 END sslg
-        FROM batting_records br JOIN players p ON p.id=br.player_id
+        FROM batting_records br
+        JOIN players p ON p.id=br.player_id
+        JOIN games g ON g.id=br.game_id
+        {top5_where}
         GROUP BY p.id HAVING SUM(br.ab)>=1
         ORDER BY savg DESC, sslg DESC, thr DESC, trbi DESC, tab DESC
         LIMIT 5
-    ''').fetchall()
+    ''', g_params).fetchall()
     badges_map = get_all_player_badges(conn)
     top5 = []
     for r in top5_rows:
@@ -1391,7 +1472,15 @@ def game_delete(gid):
 @app.route('/rankings')
 def rankings():
     conn = get_db()
-    games = conn.execute('SELECT * FROM games ORDER BY game_number DESC, id DESC').fetchall()
+    sel_year = get_selected_year(conn)
+    is_all = (sel_year == 'all')
+    if is_all:
+        games = conn.execute('SELECT * FROM games ORDER BY game_number DESC, id DESC').fetchall()
+    else:
+        games = conn.execute(
+            'SELECT * FROM games WHERE substr(game_date, 1, 4) = ? ORDER BY game_number DESC, id DESC',
+            (sel_year,)
+        ).fetchall()
     
     game_id = request.args.get('game_id', 'all')
     team = request.args.get('team', 'all')
@@ -1432,6 +1521,9 @@ def rankings():
     else:
         where = 'AND (p.team=? OR p.id IN (SELECT player_id FROM batting_records WHERE team=?))' if team != 'all' else ''
         params = [team, team] if team != 'all' else []
+        year_join_cond = '' if is_all else 'AND substr(g.game_date, 1, 4) = ?'
+        if not is_all:
+            params = [sel_year] + params
         rows = conn.execute(f'''
             SELECT p.id, p.name, p.team, p.title,
                    (SELECT team FROM batting_records WHERE player_id=p.id ORDER BY game_id DESC LIMIT 1) recent_team,
@@ -1447,7 +1539,8 @@ def rankings():
                         THEN ROUND(CAST(SUM(br.hits) AS REAL)/SUM(br.ab),3) ELSE 0 END sobp,
                    MAX(br.game_id) last_game_id
             FROM players p
-            LEFT JOIN batting_records br ON br.player_id=p.id
+            JOIN batting_records br ON br.player_id=p.id
+            JOIN games g ON g.id=br.game_id {year_join_cond}
             WHERE p.is_active=1 {where}
             GROUP BY p.id HAVING SUM(br.ab)>=1
             ORDER BY savg DESC, th DESC, tab DESC
@@ -1461,6 +1554,33 @@ def rankings():
         badges = badges_map.get(pid, {})
         d['condition_badge'] = badges.get('condition')
         d['growth_badge'] = badges.get('growth')
+
+        # Calculate MVP points for both single game and cumulative season
+        mvp_calc_row = {
+            'ab': d.get('tab', 0) or 0,
+            'hits': d.get('th', 0) or 0,
+            'singles': d.get('t1b', 0) or 0,
+            'doubles': d.get('t2b', 0) or 0,
+            'triples': d.get('t3b', 0) or 0,
+            'hr': d.get('thr', 0) or 0,
+            'rbi': d.get('trbi', 0) or 0,
+            'k': d.get('tk', 0) or 0,
+            'dp': d.get('tdp', 0) or 0,
+            'avg': d.get('savg', 0.0) or 0.0
+        }
+        d['mvp_pts'] = calc_mvp_points(mvp_calc_row)
+
+        # 시즌 몸값(만원) 계산
+        _ab = d.get('tab', 0) or 0
+        _games = d.get('games', 0) or 0
+        _hits = d.get('th', 0) or 0
+        _hr = d.get('thr', 0) or 0
+        _rbi = d.get('trbi', 0) or 0
+        _k = d.get('tk', 0) or 0
+        _avg = d.get('savg', 0.0) or 0.0
+        _sample_factor = min(1.0, _ab / 12.0)
+        _val = 1000 + _games * 200 + _hits * 150 + _hr * 400 + _rbi * 150 + (_avg * 3000) * _sample_factor - _k * 50
+        d['market_value'] = int(max(1000, round(_val / 100) * 100))
 
         # Single game award badge
         if selected_game and awards:
@@ -1488,15 +1608,35 @@ def rankings():
 @app.route('/history')
 def history():
     conn = get_db()
-    games = conn.execute('''
-        SELECT g.*,
-               COUNT(DISTINCT CASE WHEN br.team='World' THEN br.player_id END) w_players,
-               COUNT(DISTINCT CASE WHEN br.team='Believers' THEN br.player_id END) b_players,
-               SUM(br.hits) total_hits, SUM(br.hr) total_hr
-        FROM games g LEFT JOIN batting_records br ON br.game_id=g.id
-        GROUP BY g.id ORDER BY g.game_date DESC, g.id DESC
-    ''').fetchall()
+    sel_year = get_selected_year(conn)
+    if sel_year == 'all':
+        raw_games = conn.execute('''
+            SELECT g.*,
+                   COUNT(DISTINCT CASE WHEN br.team='World' THEN br.player_id END) w_players,
+                   COUNT(DISTINCT CASE WHEN br.team='Believers' THEN br.player_id END) b_players,
+                   SUM(br.hits) total_hits, SUM(br.hr) total_hr
+            FROM games g LEFT JOIN batting_records br ON br.game_id=g.id
+            GROUP BY g.id ORDER BY g.game_date DESC, g.id DESC
+        ''').fetchall()
+    else:
+        raw_games = conn.execute('''
+            SELECT g.*,
+                   COUNT(DISTINCT CASE WHEN br.team='World' THEN br.player_id END) w_players,
+                   COUNT(DISTINCT CASE WHEN br.team='Believers' THEN br.player_id END) b_players,
+                   SUM(br.hits) total_hits, SUM(br.hr) total_hr
+            FROM games g LEFT JOIN batting_records br ON br.game_id=g.id
+            WHERE substr(g.game_date, 1, 4) = ?
+            GROUP BY g.id ORDER BY g.game_date DESC, g.id DESC
+        ''', (sel_year,)).fetchall()
     conn.close()
+
+    games = []
+    for g in raw_games:
+        gd = dict(g)
+        aw = calc_game_awards(gd['id'])
+        gd['mvp'] = aw.get('mvp') if aw else None
+        games.append(gd)
+
     return render_template('history.html', games=games, fmt_date=fmt_date)
 
 def calc_mvp_points(r):
@@ -1642,15 +1782,19 @@ def calc_game_awards(gid):
         hustle = hustle_cands[0]
         hustle_reason = f"{hustle['ab']}타수 삼진 0개! 끈질긴 인플레이와 전력 배팅"
     else:
-        # 삼진 0명이 없을 경우 최다 타수 출전자
+        # 삼진 0명이 없을 경우 최다 타수 및 최소 삼진 출전자
         fallback_hustle = [
             r for r in rec_list 
-            if (not mvp or r['player_id'] != mvp['player_id'])
+            if r['ab'] >= 1
+            and (not mvp or r['player_id'] != mvp['player_id'])
             and (not mip or r['player_id'] != mip['player_id'])
             and (not unsung or r['player_id'] != unsung['player_id'])
         ]
         if fallback_hustle:
-            fallback_hustle.sort(key=lambda x: (x['ab'], -x['k']), reverse=True)
+            fallback_hustle.sort(key=lambda x: (x['ab'], -x['k'], x['hits']), reverse=True)
+            hustle = fallback_hustle[0]
+            hustle_reason = f"{hustle['ab']}타수 적극 스윙! 끝까지 포기하지 않는 열정 투혼"
+
     for aw in [mvp, mip, unsung, hustle]:
         if aw:
             aw['honor_name'] = format_player_honorific(aw['name'], aw.get('title'))
@@ -1704,7 +1848,7 @@ def sns_page(gid=None):
 
     # 시즌 종합 MVP 후보 계산 (시즌 종합 모드용)
     season_cands_raw = conn.execute('''
-        SELECT p.name, p.team,
+        SELECT p.name, p.team, p.title,
                COUNT(DISTINCT br.game_id) games,
                SUM(br.ab) ab, SUM(br.hits) hits,
                SUM(br.singles) singles, SUM(br.doubles) doubles, SUM(br.triples) triples,
@@ -1875,9 +2019,12 @@ def generate_sns_payload(d=None):
             mvp_row = sorted_season_mvp[0]
 
         mvp_name = mvp_row['name'] if mvp_row else (mvp or '—')
+        mvp_title = mvp_row.get('title', '') if mvp_row else ''
+        mvp_honor = format_player_honorific(mvp_name, mvp_title) if mvp_name != '—' else '—'
         mvp_stats_line = f"{mvp_row['mvp_pts']}점 / {mvp_row['ab']}타수 {mvp_row['hits']}안타 {mvp_row['rbi']}타점 {mvp_row['hr']}홈런" if mvp_row else "—"
         mvp_info = {
             'name': mvp_name,
+            'title': mvp_title,
             'team': mvp_row['team'] if mvp_row else 'W.B.C',
             'mvp_pts': mvp_row.get('mvp_pts', 0) if mvp_row else 0,
             'ab': mvp_row.get('ab', 0) if mvp_row else 0,
@@ -1893,6 +2040,8 @@ def generate_sns_payload(d=None):
             top6.append({
                 'rank': i + 1,
                 'name': r['name'],
+                'title': r.get('title', ''),
+                'display_name': format_player_display(r['name'], r.get('title')),
                 'team': r['team'],
                 'avg': f"{r['avg']:.3f}" if r['ab'] > 0 else ".000",
                 'hr': r['hr'],
@@ -1908,6 +2057,7 @@ def generate_sns_payload(d=None):
             ranking_table.append({
                 'rank': i + 1,
                 'name': r['name'],
+                'title': r.get('title', ''),
                 'team': r['team'],
                 'avg': f"{r['avg']:.3f}" if r['ab'] > 0 else ".000",
                 'hr': r['hr'],
@@ -2024,7 +2174,8 @@ def generate_sns_payload(d=None):
         top6_msg = ''
         for i, r in enumerate(top6):
             m = medals[i] if i < 3 else f'  {i+1}'
-            top6_msg += f"\n   {m} {r['name']} ({r['team']}) - {r['mvp_pts']}점 ({r['ab']}타수 {r['hits']}안타 {r['rbi']}타점, {r['hr']}홈런, 타율 {r['avg']})"
+            disp_name = r.get('display_name') or r['name']
+            top6_msg += f"\n   {m} {disp_name} ({r['team']}) - {r['mvp_pts']}점 ({r['ab']}타수 {r['hits']}안타 {r['rbi']}타점, {r['hr']}홈런, 타율 {r['avg']})"
 
         long_msg = f"""🏆 2026 W.B.C 시즌 종합 결산 리포트 🏆
 
@@ -2044,7 +2195,7 @@ def generate_sns_payload(d=None):
 🎊 2026 시즌 영예의 시상 (Season Awards)
 ━━━━━━━━━━━━━━━━━━━━━
 
-👑 시즌 종합 MVP: {mvp_name} ({mvp_info['team']})
+👑 시즌 종합 MVP: {mvp_honor} ({mvp_info['team']})
    [🔥 종합 {mvp_info['mvp_pts']}점 | {mvp_info['ab']}타수 {mvp_info['hits']}안타 {mvp_info['rbi']}타점 {mvp_info['hr']}홈런, 타율 {mvp_info['avg']}]
 
 📈 시즌 타자 순위 TOP 6 (종합 활약도순){top6_msg}
@@ -2064,14 +2215,14 @@ def generate_sns_payload(d=None):
 #세계로교회 #WBC #시즌결산 #스크린야구"""
 
         lead_player = top6[0] if top6 else None
-        lead_player_str = f"{lead_player['name']} [{lead_player['mvp_pts']}점] (타율 {lead_player['avg']})" if lead_player else "—"
+        lead_player_str = f"{lead_player.get('display_name', lead_player['name'])} [{lead_player['mvp_pts']}점] (타율 {lead_player['avg']})" if lead_player else "—"
 
         short_msg = f"""🏆 2026 W.B.C 시즌 종합 결산 | {dstr}
 
 🔥 Believers ({b_wins}승 {w_wins}패 / {b_runs}득점)
 ⚡ World     ({w_wins}승 {b_wins}패 / {w_runs}득점)
 
-👑 시즌 종합 MVP: {mvp_name} ({mvp_info['team']})
+👑 시즌 종합 MVP: {mvp_honor} ({mvp_info['team']})
 🎯 시즌 최고 타자(1위): {lead_player_str}
 
 📢 {recruitment_title} : {target_audience}
@@ -2094,8 +2245,10 @@ def generate_sns_payload(d=None):
             'winner_scores': [f"{total_games_count}G", f"{lead_team['wins']}W", f"{lead_team['losses']}L", f"{lead_team['ties']}D", f"{lead_team['runs']}", f"{lead_team['hits']}", f"{lead_team['hr']}", f"{lead_team['avg']}"],
             'loser_scores': [f"{total_games_count}G", f"{trail_team['wins']}W", f"{trail_team['losses']}L", f"{trail_team['ties']}D", f"{trail_team['runs']}", f"{trail_team['hits']}", f"{trail_team['hr']}", f"{trail_team['avg']}"],
             'winner_h': lead_team['hits'],
+            'winner_hr': lead_team['hr'],
             'winner_e': 0,
             'loser_h': trail_team['hits'],
+            'loser_hr': trail_team['hr'],
             'loser_e': 0,
             'top_ranks': top6,
             'ranking_table': ranking_table,
@@ -2115,7 +2268,6 @@ def generate_sns_payload(d=None):
             }
         }
 
-        conn.close()
         return {
             'long': long_msg,
             'short': short_msg,
@@ -2387,6 +2539,8 @@ def generate_sns_payload(d=None):
     loser_score = loser_team_obj.get('r', 0) if loser_team_obj else 0
     winner_h = winner_team_obj.get('h', 0) if winner_team_obj else 0
     loser_h = loser_team_obj.get('h', 0) if loser_team_obj else 0
+    winner_hr = winner_team_obj.get('hr', 0) if winner_team_obj else 0
+    loser_hr = loser_team_obj.get('hr', 0) if loser_team_obj else 0
     winner_e = winner_team_obj.get('e', 0) if winner_team_obj else 0
     loser_e = loser_team_obj.get('e', 0) if loser_team_obj else 0
 
@@ -2395,6 +2549,7 @@ def generate_sns_payload(d=None):
         top6.append({
             'rank': i + 1,
             'name': r['name'],
+            'title': r.get('title', ''),
             'team': r['team'],
             'avg': f"{r['avg']:.3f}" if r['ab'] > 0 else ".000",
             'hr': r['hr'],
@@ -2408,6 +2563,7 @@ def generate_sns_payload(d=None):
     mvp_stats_line = f"{mvp_row['mvp_pts']}점 / {mvp_row['ab']}타수 {mvp_row['hits']}안타 {mvp_row['rbi']}타점 {mvp_row['hr']}홈런" if mvp_row else "—"
     mvp_info = {
         'name': mvp_name,
+        'title': mvp_title,
         'team': mvp_row['team'] if mvp_row else 'W.B.C',
         'mvp_pts': mvp_row.get('mvp_pts', 0) if mvp_row else 0,
         'ab': mvp_row.get('ab', 0) if mvp_row else 0,
@@ -2449,9 +2605,9 @@ def generate_sns_payload(d=None):
 - Bright stadium floodlights illuminating the scene from upper corners with volumetric light rays
 - Date badge/ribbon: "{dstr}"
 - Subtitle line: "{winner_name} WIN! {winner_score}:{loser_score} 승리"
-- Mini baseball scoreboard at the bottom showing columns: TEAM, {innings_header_str}, R, H, E, with two team rows (winner on top in highlighted gold color, loser below):
-  - {winner_name}: {winner_inn_str} {winner_score} {winner_h} {winner_e}
-  - {loser_name}: {loser_inn_str} {loser_score} {loser_h} {loser_e}
+- Mini baseball scoreboard at the bottom showing columns: TEAM, {innings_header_str}, R, H, HR, with two team rows (winner on top in highlighted gold color, loser below):
+  - {winner_name}: {winner_inn_str} {winner_score} {winner_h} {winner_hr}
+  - {loser_name}: {loser_inn_str} {loser_score} {loser_h} {loser_hr}
 
 **SECTION 2 (CENTER) — '{center_sec_title}':**
 - Top header line: '{center_sec_title}'
@@ -2491,9 +2647,9 @@ def generate_sns_payload(d=None):
 - 교차된 목재 야구 배트와 중앙 야구공 엠블럼, 상단 스타디움 조명 빛줄기
 - 날짜 리본 배지: "{dstr}"
 - 승리 부제: "{winner_name} WIN! {winner_score}:{loser_score} 승리"
-- 하단 미니 LED 전광판 스코어보드 (팀명, {innings_header_str}, R, H, E):
-  - {winner_name}: {winner_inn_str} {winner_score} {winner_h} {winner_e} (승리팀 골드 하이라이트)
-  - {loser_name}: {loser_inn_str} {loser_score} {loser_h} {loser_e}
+- 하단 미니 LED 전광판 스코어보드 (팀명, {innings_header_str}, R, H, HR):
+  - {winner_name}: {winner_inn_str} {winner_score} {winner_h} {winner_hr} (승리팀 골드 하이라이트)
+  - {loser_name}: {loser_inn_str} {loser_score} {loser_h} {loser_hr}
 
 2. 중앙 섹션 [{center_sec_title}]:
 - 상단 헤더: '{center_sec_title}'
@@ -2526,6 +2682,7 @@ def generate_sns_payload(d=None):
         ranking_table.append({
             'rank': i + 1,
             'name': r['name'],
+            'title': r.get('title', ''),
             'team': r['team'],
             'avg': f"{r['avg']:.3f}" if r['ab'] > 0 else ".000",
             'hr': r['hr'],
@@ -2550,8 +2707,10 @@ def generate_sns_payload(d=None):
         'win_subtitle': f"{winner_name} WIN! {winner_score}:{loser_score} 승리",
         'table_type': 'game',
         'winner_h': winner_h,
+        'winner_hr': winner_hr,
         'winner_e': winner_e,
         'loser_h': loser_h,
+        'loser_hr': loser_hr,
         'loser_e': loser_e,
         'innings': innings_list,
         'winner_scores': winner_scores,
@@ -2574,7 +2733,6 @@ def generate_sns_payload(d=None):
         }
     }
 
-    conn.close()
     return {
         'long': long_msg,
         'short': short_msg,
@@ -3068,15 +3226,15 @@ def generate_player_scouting_report(d):
         
     if k == 0 and ab >= 3:
         strengths.append({
-            'badge': '무삼진/선구안',
-            'title': '단 1개의 삼진도 허용하지 않은 완벽한 컨택 존',
-            'desc': f'{ab}타석 무삼진으로 불리한 볼카운트에서도 반드시 인플레이 타구를 만들어내는 끈질김을 보유했습니다.'
+            'badge': '무삼진/컨택',
+            'title': '단 1개의 삼진도 허용하지 않은 완벽한 인플레이 집중력',
+            'desc': f'{ab}타석 무삼진으로 스트라이크 카운트 압박 속에서도 반드시 인플레이 타구를 만들어내는 끈질김을 보유했습니다.'
         })
     elif k_rate <= 0.15 and ab >= 4:
         strengths.append({
-            'badge': '선구안 안정',
-            'title': '스트라이크 존에 대한 뛰어난 판별력',
-            'desc': f'낮은 삼진율({k_rate*100:.1f}%)로 유인구에 쉽게 속지 않고 본인의 히팅 존을 철저하게 지켜냅니다.'
+            'badge': '컨택 집중력',
+            'title': '헛스윙을 최소화하는 안정적인 배트 컨트롤',
+            'desc': f'낮은 삼진율({k_rate*100:.1f}%)로 매 구질이 스트라이크로 카운트되는 환경에서도 흔들림 없이 정타를 만들어냅니다.'
         })
 
     if dp == 0 and ab >= 3:
@@ -3096,15 +3254,15 @@ def generate_player_scouting_report(d):
     # 2. 보완점 및 주의사항 (Weaknesses & Focus)
     if k >= 3 or k_rate >= 0.35:
         weaknesses.append({
-            'badge': '유인구 대처',
-            'title': '2스트라이크 이후 바깥쪽/낮은 공 유인구 헛스윙 관리',
-            'desc': f'삼진율({k_rate*100:.1f}%) 관리를 위해 볼카운트가 몰렸을 때 존을 벗어나는 유인구를 골라내는 선구안 보완이 요구됩니다.'
+            'badge': '삼진 억제',
+            'title': '2스트라이크 이후 결정구 헛스윙 및 타이밍 관리',
+            'desc': f'삼진율({k_rate*100:.1f}%) 관리를 위해 카운트가 몰리기 전 초구·2구부터 적극적으로 정타 타이밍을 잡는 어프로치가 권장됩니다.'
         })
     elif k >= 1:
         weaknesses.append({
-            'badge': '선구안 보강',
+            'badge': '컨택 보강',
             'title': '결정구 타격 시 히팅 포인트 흔들림 방지',
-            'desc': '유리한 카운트에서는 좋은 타구가 나오나, 2스트라이크 이후 떨어지는 변화구에 배트가 끌려나가지 않도록 주의해야 합니다.'
+            'desc': '초구·2구에서는 좋은 타구가 나오나, 2스트라이크 이후 급격한 코스에 배트 중심이 빗나가지 않도록 간결한 스윙이 필요합니다.'
         })
 
     if hr == 0 and (slg - avg) < 0.1 and hits >= 1:
