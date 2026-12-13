@@ -257,7 +257,16 @@
                         {{ p.sslg | rate }}
                     </td>
                     <td class="stat-mono fw-bold text-primary" data-col="market_value" data-val="{{ p.market_value }}">
-                        {{ "{:,}".format(p.market_value) }}만
+                        <div>{{ "{:,}".format(p.market_value) }}만</div>
+                        {% if p.value_diff is not none %}
+                            {% if p.value_diff > 0 %}
+                                <div class="small text-danger fw-normal" style="font-size: 0.72rem;">▲ +{{ "{:,}".format(p.value_diff) }}만</div>
+                            {% elif p.value_diff < 0 %}
+                                <div class="small text-primary fw-normal" style="font-size: 0.72rem;">▼ {{ "{:,}".format(p.value_diff) }}만</div>
+                            {% else %}
+                                <div class="small text-muted fw-normal" style="font-size: 0.72rem;">- 0</div>
+                            {% endif %}
+                        {% endif %}
                     </td>
                     <td class="stat-mono fw-bold text-danger" data-col="mvp_pts" data-val="{{ p.mvp_pts }}">
                         {{ '%g'|format(p.mvp_pts or 0) }}점

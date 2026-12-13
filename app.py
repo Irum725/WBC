@@ -1571,16 +1571,38 @@ def rankings():
         d['mvp_pts'] = calc_mvp_points(mvp_calc_row)
 
         # 시즌 몸값(만원) 계산
+        def _calc_mv(g_cnt, ab_cnt, h_cnt, hr_cnt, rbi_cnt, k_cnt):
+            avg_val = (h_cnt / ab_cnt) if ab_cnt > 0 else 0.0
+            sf = min(1.0, ab_cnt / 12.0)
+            v = 1000 + g_cnt * 200 + h_cnt * 150 + hr_cnt * 400 + rbi_cnt * 150 + (avg_val * 3000) * sf - k_cnt * 50
+            return int(max(1000, round(v / 100) * 100))
+
         _ab = d.get('tab', 0) or 0
         _games = d.get('games', 0) or 0
         _hits = d.get('th', 0) or 0
         _hr = d.get('thr', 0) or 0
         _rbi = d.get('trbi', 0) or 0
         _k = d.get('tk', 0) or 0
-        _avg = d.get('savg', 0.0) or 0.0
-        _sample_factor = min(1.0, _ab / 12.0)
-        _val = 1000 + _games * 200 + _hits * 150 + _hr * 400 + _rbi * 150 + (_avg * 3000) * _sample_factor - _k * 50
-        d['market_value'] = int(max(1000, round(_val / 100) * 100))
+        d['market_value'] = _calc_mv(_games, _ab, _hits, _hr, _rbi, _k)
+        d['value_diff'] = None
+
+        # 누적 조회 시 직전 경기 대비 몸값 변화량 계산
+        if not selected_game and _games >= 2 and d.get('last_game_id'):
+            prev_row = conn.execute(f'''
+                SELECT COUNT(DISTINCT br.game_id) g_cnt,
+                       COALESCE(SUM(br.ab), 0) ab_cnt,
+                       COALESCE(SUM(br.hits), 0) h_cnt,
+                       COALESCE(SUM(br.hr), 0) hr_cnt,
+                       COALESCE(SUM(br.rbi), 0) rbi_cnt,
+                       COALESCE(SUM(br.k), 0) k_cnt
+                FROM batting_records br
+                JOIN games g ON g.id = br.game_id
+                WHERE br.player_id = ? AND br.game_id != ?
+                {'' if is_all else 'AND substr(g.game_date, 1, 4) = ?'}
+            ''', (pid, d['last_game_id']) if is_all else (pid, d['last_game_id'], sel_year)).fetchone()
+            if prev_row and prev_row['ab_cnt'] > 0:
+                prev_mv = _calc_mv(prev_row['g_cnt'], prev_row['ab_cnt'], prev_row['h_cnt'], prev_row['hr_cnt'], prev_row['rbi_cnt'], prev_row['k_cnt'])
+                d['value_diff'] = d['market_value'] - prev_mv
 
         # Single game award badge
         if selected_game and awards:
